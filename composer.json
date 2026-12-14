@@ -1,0 +1,36 @@
+{
+    "name": "filmhelper/jwt-auth",
+    "description": "JWT access tokens with rotating opaque refresh tokens.",
+    "type": "library",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.4",
+        "ext-json": "*",
+        "ext-mbstring": "*",
+        "ext-openssl": "*",
+        "ext-sodium": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12"
+    },
+    "autoload": {
+        "psr-4": {
+            "FilmHelper\\JwtAuth\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "FilmHelper\\JwtAuth\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/jwt-keygen"
+    ],
+    "scripts": {
+        "test": "phpunit",
+        "coverage": "phpunit --coverage-text"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
