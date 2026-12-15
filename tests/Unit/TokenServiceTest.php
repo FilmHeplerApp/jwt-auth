@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace FilmHelper\JwtAuth\Tests\Unit;
 
+use Closure;
 use FilmHelper\JwtAuth\Encoding\Base64Url;
 use FilmHelper\JwtAuth\Encoding\Json;
 use FilmHelper\JwtAuth\Exception\InvalidConfigurationException;
@@ -17,12 +18,14 @@ use FilmHelper\JwtAuth\Exception\RefreshTokenReusedException;
 use FilmHelper\JwtAuth\Exception\SessionExpiredException;
 use FilmHelper\JwtAuth\Exception\SessionRevokedException;
 use FilmHelper\JwtAuth\Exception\TokenException;
+use FilmHelper\JwtAuth\Exception\TokenExpiredException;
 use FilmHelper\JwtAuth\Exception\UnknownKeyException;
 use FilmHelper\JwtAuth\Jwt\JwtEncoder;
 use FilmHelper\JwtAuth\Key\KeySet;
 use FilmHelper\JwtAuth\Key\SigningKey;
 use FilmHelper\JwtAuth\Key\VerificationKey;
 use FilmHelper\JwtAuth\Session\InMemorySessionStore;
+use FilmHelper\JwtAuth\Session\Session;
 use FilmHelper\JwtAuth\Tests\Support\FixedClock;
 use FilmHelper\JwtAuth\Tests\Support\SequenceRandomGenerator;
 use FilmHelper\JwtAuth\Token\TokenServiceConfig;
@@ -127,7 +130,7 @@ final class TokenServiceTest extends TestCase
     public function refresh_rotates_token_and_updates_custom_claims(): void
     {
         $first = $this->service->issue('42', ['role' => 'user']);
-        $second = $this->service->refresh($first->refreshToken, ['role' => 'admin']);
+        $second = $this->service->refresh($first->refreshToken, static fn (Session $session): array => ['role' => $session->subject === '42' ? 'admin' : 'user']);
         $claims = $this->service->validateAccessToken($second->accessToken);
 
         self::assertSame($first->sessionId, $second->sessionId);
@@ -144,7 +147,7 @@ final class TokenServiceTest extends TestCase
         $pair = $this->service->issue('42');
 
         try {
-            $this->service->refresh($pair->refreshToken, ['sub' => '1']);
+            $this->service->refresh($pair->refreshToken, static fn (): array => ['sub' => '1']);
             self::fail('Exception expected.');
         } catch (InvalidArgumentException) {
             self::assertSame($pair->sessionId, $this->service->refresh($pair->refreshToken)->sessionId);
@@ -253,6 +256,123 @@ final class TokenServiceTest extends TestCase
 
         $this->expectException(SessionRevokedException::class);
         $this->service->validateAccessToken($pair->accessToken);
+    }
+
+    #[Test]
+    public function claims_callback_runs_only_for_verified_active_session(): void
+    {
+        $pair = $this->service->issue('42');
+        $forged = 'rt1.'.$pair->sessionId.'.'.Base64Url::encode(random_bytes(32));
+        $mustNotRun = static fn (): array => self::fail('Claims callback must not run.');
+
+        $this->assertFails(InvalidRefreshTokenException::class, $forged, $mustNotRun);
+
+        $this->service->revokeSession($pair->sessionId);
+
+        $this->assertFails(SessionRevokedException::class, $pair->refreshToken, $mustNotRun);
+    }
+
+    #[Test]
+    public function rotated_token_after_logout_is_reported_as_revoked(): void
+    {
+        $first = $this->service->issue('42');
+        $second = $this->service->refresh($first->refreshToken);
+        $this->service->revokeSession($first->sessionId);
+
+        $this->assertFails(SessionRevokedException::class, $first->refreshToken);
+        $this->assertFails(SessionRevokedException::class, $second->refreshToken);
+    }
+
+    #[Test]
+    public function access_token_does_not_outlive_session(): void
+    {
+        $service = $this->createService(config: ['refreshTtlSeconds' => 3600, 'sessionAbsoluteTtlSeconds' => 3600]);
+        $pair = $service->issue('42');
+        $absoluteExpiresAt = $this->store->findSession($pair->sessionId)?->absoluteExpiresAt;
+        $this->clock->advance(3300);
+
+        $refreshed = $service->refresh($pair->refreshToken);
+
+        self::assertEquals($absoluteExpiresAt, $refreshed->accessTokenExpiresAt);
+        self::assertEquals($absoluteExpiresAt, $refreshed->refreshTokenExpiresAt);
+
+        $this->clock->advance(300 + 30);
+
+        $this->expectException(TokenExpiredException::class);
+
+        $service->validateAccessToken($refreshed->accessToken);
+    }
+
+    #[Test]
+    #[TestWith(["\xB1", []])]
+    #[TestWith(['42', ['name' => "\xB1"]])]
+    #[TestWith(['42', ["\xB1" => 'x']])]
+    #[TestWith(['42', ['score' => INF]])]
+    public function claims_that_cannot_be_encoded_are_rejected(string $subject, array $claims): void
+    {
+        try {
+            $this->service->issue($subject, $claims);
+            self::fail('Exception expected.');
+        } catch (InvalidArgumentException $exception) {
+            self::assertStringStartsWith('Subject and custom claims must be encodable as JSON', $exception->getMessage());
+            self::assertSame([], $this->service->listActiveSessions($subject));
+        }
+
+        $pair = $this->service->issue('42');
+
+        try {
+            $this->service->refresh($pair->refreshToken, static fn (): array => ['name' => "\xB1"]);
+            self::fail('Exception expected.');
+        } catch (InvalidArgumentException) {
+            self::assertSame($pair->sessionId, $this->service->refresh($pair->refreshToken)->sessionId);
+        }
+    }
+
+    #[Test]
+    public function oversized_access_token_is_not_issued(): void
+    {
+        $claims = ['data' => str_repeat('a', 4096)];
+
+        try {
+            $this->service->issue('42', $claims);
+            self::fail('Exception expected.');
+        } catch (InvalidArgumentException) {
+            self::assertSame([], $this->service->listActiveSessions('42'));
+        }
+
+        $pair = $this->service->issue('42');
+
+        try {
+            $this->service->refresh($pair->refreshToken, static fn (): array => $claims);
+            self::fail('Exception expected.');
+        } catch (InvalidArgumentException) {
+            self::assertSame($pair->sessionId, $this->service->refresh($pair->refreshToken)->sessionId);
+        }
+    }
+
+    #[Test]
+    public function session_is_revoked_for_subject_only_if_owned_and_active(): void
+    {
+        $own = $this->service->issue('42');
+        $foreign = $this->service->issue('7');
+
+        self::assertFalse($this->service->revokeSessionForSubject('42', $foreign->sessionId));
+        self::assertFalse($this->service->revokeSessionForSubject('42', '01KCF8Y9Q3M7ZK1V5X2N4R6T8W'));
+        self::assertTrue($this->service->revokeSessionForSubject('42', $own->sessionId));
+        self::assertFalse($this->service->revokeSessionForSubject('42', $own->sessionId));
+        self::assertSame('logout', $this->store->findSession($own->sessionId)?->revokeReason);
+        self::assertNull($this->store->findSession($foreign->sessionId)?->revokedAt);
+    }
+
+    #[Test]
+    public function expired_sessions_are_neither_listed_nor_counted(): void
+    {
+        $pair = $this->service->issue('42');
+        $this->clock->advance(2_592_000);
+
+        self::assertSame([], $this->service->listActiveSessions('42'));
+        self::assertSame(0, $this->service->revokeAllSessions('42'));
+        self::assertFalse($this->service->revokeSessionForSubject('42', $pair->sessionId));
     }
 
     #[Test]
@@ -389,10 +509,13 @@ final class TokenServiceTest extends TestCase
     }
 
 
-    private function createService(bool $withChecker = true, array $allowedAlgorithms = ['EdDSA']): TokenService
-    {
+    private function createService(
+        bool  $withChecker = true,
+        array $allowedAlgorithms = ['EdDSA'],
+        array $config = [],
+    ): TokenService {
         return new TokenService(
-            new TokenServiceConfig('api', 'mobile', allowedAlgorithms: $allowedAlgorithms),
+            new TokenServiceConfig('api', 'mobile', ...$config, allowedAlgorithms: $allowedAlgorithms),
             $this->keys,
             $this->store,
             $withChecker ? $this->store : null,
@@ -419,10 +542,10 @@ final class TokenServiceTest extends TestCase
         );
     }
 
-    private function assertFails(string $exception, string $refreshToken): void
+    private function assertFails(string $exception, string $refreshToken, ?Closure $customClaims = null): void
     {
         try {
-            $this->service->refresh($refreshToken);
+            $this->service->refresh($refreshToken, $customClaims);
             self::fail('Exception expected.');
         } catch (TokenException $caught) {
             self::assertInstanceOf($exception, $caught);

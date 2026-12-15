@@ -36,9 +36,11 @@ interface SessionStoreInterface
      * 2. session revoked: sessionRevoked();
      * 3. token already rotated: alreadyRotated() with the found record;
      * 4. expiresAt <= $now: expired();
-     * 5. otherwise set rotatedAt and replacedById, save $newToken and return rotated().
+     * 5. otherwise set rotatedAt and replacedById on the old record, save $newToken,
+     *    set the session's lastUsedAt to $now and expiresAt to $newToken->expiresAt, and return rotated().
      *
-     * In cases 1-4 nothing is changed.
+     * In cases 1-4 nothing is changed. Rotated records must be kept until the session's absoluteExpiresAt:
+     * a replayed old token is detected as reuse only while its record exists.
      */
     public function rotate(
         string             $oldTokenHash,
@@ -49,6 +51,9 @@ interface SessionStoreInterface
     /**
      * Revokes the session. Does nothing for an unknown or already revoked session:
      * the first revocation time and reason are kept.
+     *
+     * Also called by the package itself when token reuse is detected, so a cache behind
+     * SessionStateCheckerInterface must be invalidated here, not in the calling code.
      */
     public function revokeSession(
         string            $sessionId,
@@ -57,7 +62,8 @@ interface SessionStoreInterface
     ): void;
 
     /**
-     * Revokes all active sessions of the subject except $exceptSessionId.
+     * Revokes all sessions of the subject that are active at $now (see Session::isActiveAt()),
+     * except $exceptSessionId.
      *
      * @return int number of sessions revoked by this call
      */
@@ -69,7 +75,7 @@ interface SessionStoreInterface
     ): int;
 
     /**
-     * Returns sessions that are not revoked and have not reached absoluteExpiresAt.
+     * Returns the subject's sessions that are active at $now (see Session::isActiveAt()).
      *
      * @return list<Session>
      */

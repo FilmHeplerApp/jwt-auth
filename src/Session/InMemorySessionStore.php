@@ -64,6 +64,11 @@ final class InMemorySessionStore implements SessionStateCheckerInterface, Sessio
             replacedById: $newToken->id,
         );
         $this->tokens[$newToken->tokenHash] = $newToken;
+        $this->sessions[$record->sessionId] = $this->updateSession(
+            $this->sessions[$record->sessionId],
+            lastUsedAt: $now,
+            expiresAt: $newToken->expiresAt,
+        );
 
         return RotationResult::rotated();
     }
@@ -74,16 +79,10 @@ final class InMemorySessionStore implements SessionStateCheckerInterface, Sessio
             return;
         }
 
-        $session = $this->sessions[$sessionId];
-
-        $this->sessions[$sessionId] = new Session(
-            id: $session->id,
-            subject: $session->subject,
-            createdAt: $session->createdAt,
-            absoluteExpiresAt: $session->absoluteExpiresAt,
+        $this->sessions[$sessionId] = $this->updateSession(
+            session: $this->sessions[$sessionId],
             revokedAt: $now,
             revokeReason: $reason,
-            metadata: $session->metadata,
         );
     }
 
@@ -96,7 +95,7 @@ final class InMemorySessionStore implements SessionStateCheckerInterface, Sessio
         $revoked = 0;
 
         foreach ($this->sessions as $session) {
-            if ($session->subject === $subject && $session->id !== $exceptSessionId && $session->revokedAt === null) {
+            if ($session->subject === $subject && $session->id !== $exceptSessionId && $session->isActiveAt($now)) {
                 $this->revokeSession($session->id, $reason, $now);
                 $revoked++;
             }
@@ -109,9 +108,7 @@ final class InMemorySessionStore implements SessionStateCheckerInterface, Sessio
     {
         return array_values(array_filter(
             $this->sessions,
-            static fn (Session $session): bool => $session->subject === $subject
-                && $session->revokedAt === null
-                && $session->absoluteExpiresAt > $now,
+            static fn (Session $session): bool => $session->subject === $subject && $session->isActiveAt($now),
         ));
     }
 
@@ -120,5 +117,26 @@ final class InMemorySessionStore implements SessionStateCheckerInterface, Sessio
         $session = $this->findSession($sessionId);
 
         return $session !== null && $session->revokedAt === null;
+    }
+
+
+    private function updateSession(
+        Session            $session,
+        ?DateTimeImmutable $lastUsedAt = null,
+        ?DateTimeImmutable $expiresAt = null,
+        ?DateTimeImmutable $revokedAt = null,
+        ?string            $revokeReason = null,
+    ): Session {
+        return new Session(
+            id: $session->id,
+            subject: $session->subject,
+            createdAt: $session->createdAt,
+            lastUsedAt: $lastUsedAt ?? $session->lastUsedAt,
+            expiresAt: $expiresAt ?? $session->expiresAt,
+            absoluteExpiresAt: $session->absoluteExpiresAt,
+            revokedAt: $revokedAt ?? $session->revokedAt,
+            revokeReason: $revokeReason ?? $session->revokeReason,
+            metadata: $session->metadata,
+        );
     }
 }

@@ -32,18 +32,24 @@ $tokens = new TokenService(
 
 $pair = $tokens->issue($userId, ['role' => $role], ['device_id' => $deviceId]);
 $claims = $tokens->validateAccessToken($pair->accessToken);
-$newPair = $tokens->refresh($pair->refreshToken, ['role' => $role]);
+$newPair = $tokens->refresh($pair->refreshToken, fn (Session $session): array => ['role' => $users->roleOf($session->subject)]);
+
+$sessions = $tokens->listActiveSessions($userId);
+$revoked = $tokens->revokeSessionForSubject($userId, $sessionId);
 ```
 
 - `$sessionStore` implements `SessionStoreInterface`. `InMemorySessionStore` is for tests only.
 - `$sessionStateChecker` makes revocation immediate for access tokens. With `null`, an access token works until it expires.
+- A user request to end one of their sessions must go through `revokeSessionForSubject()`. It returns `false` for a session that does not exist, belongs to someone else, or is no longer active, which maps to 404. `revokeSession()` does not check the owner and is meant for the current session or for administrators.
 - Token errors extend `TokenException`; map them by `reason()`. `InvalidKeyException` and `InvalidConfigurationException` are configuration errors and should stop the application at startup.
 
 ### Refreshing safely
 
 **Do not call `refresh()` inside an outer database transaction.** When a stolen token is detected, the session is revoked and an exception is thrown. Rolling back the outer transaction would undo the revocation.
 
-To load the user before refreshing, get the session with `$sessionStore->findSession(RefreshToken::parse($token)->sessionId)`. Parsing does not prove that the token is genuine, so revoke a blocked user's session with `revokeSessionByRefreshToken()`, which checks the secret.
+Custom claims for the new access token come from a callback. It receives the session and runs only after the token secret is verified and the session is found active, so it is safe to load the user by `$session->subject` there. To refuse a blocked user, revoke the session inside the callback and throw: the refresh token stays unspent and the exception reaches the caller.
+
+An access token never outlives its session, and an access token longer than `maxTokenLength` is never issued: `issue()` and `refresh()` throw `InvalidArgumentException` before anything is stored.
 
 A repeated refresh within `reuseGraceSeconds` fails with `refresh_token_already_rotated` and keeps the session. The client should use the latest pair it has saved.
 
@@ -97,7 +103,7 @@ $keys = new KeySet(
 );
 ```
 
-`KeySet` fails at startup if the signing key has no verification key with the same `kid`, or if two verification keys share a `kid`.
+`KeySet` fails at startup if the signing key has no verification key with the same `kid`, if that verification key is not the signing key's pair (it signs and verifies a probe string), or if two verification keys share a `kid`.
 
 ### Key rotation
 
@@ -166,9 +172,14 @@ If the private key of the active pair leaks, do not wait. Generate a new pair an
 | Session revoked | `sessionRevoked()` | none |
 | `rotatedAt` is set | `alreadyRotated($record)` | none |
 | `expiresAt <= now` | `expired()` | none |
-| Otherwise | `rotated()` | set `rotatedAt` and `replacedById`, insert the new token |
+| Otherwise | `rotated()` | set `rotatedAt` and `replacedById`, insert the new token, set the session's `lastUsedAt` to now and `expiresAt` to the new token's `expiresAt` |
 
-Revoking an already revoked session must keep the original date and reason.
+Other requirements:
+
+- **Keep rotated tokens until the session's `absoluteExpiresAt`.** Reuse of a stolen token is detected only while its rotated record exists. If a cleanup job deletes rotated tokens earlier, a replayed token gets `invalid_refresh_token` and the session stays alive.
+- **A session is active** while it is not revoked and its `expiresAt` is in the future (`Session::isActiveAt()`). `listActiveSessions()` and `revokeAllForSubject()` must use the same rule, so expired sessions are neither listed nor counted.
+- **Revoking an already revoked session must keep the original date and reason.**
+- **Invalidate the `SessionStateCheckerInterface` cache inside `revokeSession()` and `revokeAllForSubject()`.** The package revokes sessions itself when it detects token reuse, so invalidating the cache only in application code would leave a stolen access token working until it expires.
 
 Check the implementation with the bundled contract tests. Add them to the application's `composer.json`:
 

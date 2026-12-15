@@ -126,6 +126,18 @@ final class KeyTest extends TestCase
     }
 
     #[Test]
+    public function key_set_rejects_keys_that_are_not_a_pair(): void
+    {
+        $signing = SigningKey::eddsa('k', sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()));
+        $foreign = VerificationKey::eddsa('k', sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
+
+        $this->expectException(InvalidKeyException::class);
+        $this->expectExceptionMessage('Active signing key does not match its verification key.');
+
+        new KeySet($signing, $foreign);
+    }
+
+    #[Test]
     public function key_set_rejects_duplicate_ids(): void
     {
         $key = VerificationKey::hs256('k', self::SECRET);

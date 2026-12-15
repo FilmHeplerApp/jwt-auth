@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace FilmHelper\JwtAuth;
 
+use Closure;
 use DateTimeImmutable;
 use FilmHelper\JwtAuth\Clock\ClockInterface;
 use FilmHelper\JwtAuth\Exception\InvalidConfigurationException;
@@ -76,7 +77,7 @@ final readonly class TokenService
      * @param  array<string, scalar|list<scalar>>  $customClaims
      * @param  array<string, string>  $sessionMetadata
      *
-     * @throws InvalidArgumentException empty subject, reserved claim name or invalid claim value
+     * @throws InvalidArgumentException empty subject, reserved claim name, invalid claim value, data that is not valid UTF-8 or access token longer than maxTokenLength
      */
     public function issue(
         string $subject,
@@ -88,11 +89,14 @@ final readonly class TokenService
         }
 
         $now = $this->clock->now();
+        $absoluteExpiresAt = self::plusSeconds($now, $this->config->sessionAbsoluteTtlSeconds);
         $session = new Session(
             id: $this->ulid->generate(),
             subject: $subject,
             createdAt: $now,
-            absoluteExpiresAt: $now->modify(sprintf('+%d seconds', $this->config->sessionAbsoluteTtlSeconds)),
+            lastUsedAt: $now,
+            expiresAt: $this->refreshTokenExpiresAt($now, $absoluteExpiresAt),
+            absoluteExpiresAt: $absoluteExpiresAt,
             metadata: $sessionMetadata,
         );
         $refreshToken = RefreshToken::generate($session->id, $this->random);
@@ -110,7 +114,11 @@ final readonly class TokenService
      * Do not call inside an outer database transaction: when a token is reused, the session is revoked
      * and an exception is thrown, so rolling back the transaction would undo the revocation.
      *
-     * @param  array<string, scalar|list<scalar>>  $customClaims  passed again on every refresh
+     * $customClaims returns the claims for the new access token. It is called only after the token secret
+     * is verified and the session is found active, so it may load the user by $session->subject.
+     * An exception thrown from it leaves the refresh token unspent.
+     *
+     * @param  (Closure(Session): array<string, scalar|list<scalar>>)|null  $customClaims
      *
      * @throws InvalidRefreshTokenException
      * @throws RefreshTokenExpiredException
@@ -118,9 +126,9 @@ final readonly class TokenService
      * @throws RefreshTokenReusedException repeated after reuseGraceSeconds, the session is revoked
      * @throws SessionExpiredException
      * @throws SessionRevokedException
-     * @throws InvalidArgumentException invalid $customClaims
+     * @throws InvalidArgumentException invalid custom claims, data that is not valid UTF-8 or access token longer than maxTokenLength
      */
-    public function refresh(#[SensitiveParameter] string $refreshToken, array $customClaims = []): TokenPair
+    public function refresh(#[SensitiveParameter] string $refreshToken, ?Closure $customClaims = null): TokenPair
     {
         $presentedToken = $this->resolveRefreshToken($refreshToken);
         $session = $this->sessions->findSession($presentedToken->sessionId) ?? throw new InvalidRefreshTokenException;
@@ -130,9 +138,13 @@ final readonly class TokenService
             throw new SessionExpiredException;
         }
 
+        if ($session->revokedAt !== null) {
+            throw new SessionRevokedException;
+        }
+
         $newToken = RefreshToken::generate($session->id, $this->random);
         $newRecord = $this->createRecord($newToken, $session, $now);
-        $pair = $this->createPair($newToken, $newRecord, $session, $customClaims, $now);
+        $pair = $this->createPair($newToken, $newRecord, $session, $customClaims === null ? [] : $customClaims($session), $now);
         $result = $this->sessions->rotate($presentedToken->hash(), $newRecord, $now);
 
         return match ($result->status) {
@@ -173,6 +185,7 @@ final readonly class TokenService
         );
     }
 
+    /** Revokes any session by id without checking its owner. For user requests use revokeSessionForSubject(). */
     public function revokeSession(string $sessionId, string $reason = 'logout'): void
     {
         $this->sessions->revokeSession($sessionId, $reason, $this->clock->now());
@@ -186,6 +199,25 @@ final readonly class TokenService
     public function revokeSessionByRefreshToken(#[SensitiveParameter] string $refreshToken, string $reason = 'logout'): void
     {
         $this->revokeSession($this->resolveRefreshToken($refreshToken)->sessionId, $reason);
+    }
+
+    /**
+     * Revokes the session only if it belongs to $subject and is active.
+     *
+     * @return bool false if the session does not exist, belongs to another subject, or is already revoked or expired
+     */
+    public function revokeSessionForSubject(string $subject, string $sessionId, string $reason = 'logout'): bool
+    {
+        $session = $this->sessions->findSession($sessionId);
+        $now = $this->clock->now();
+
+        if ($session?->subject !== $subject || !$session->isActiveAt($now)) {
+            return false;
+        }
+
+        $this->sessions->revokeSession($sessionId, $reason, $now);
+
+        return true;
     }
 
     /** @return int number of revoked sessions */
@@ -220,13 +252,16 @@ final readonly class TokenService
             sessionId: $session->id,
             tokenHash: $token->hash(),
             issuedAt: $now,
-            expiresAt: min($now->modify(sprintf('+%d seconds', $this->config->refreshTtlSeconds)), $session->absoluteExpiresAt),
+            expiresAt: $this->refreshTokenExpiresAt($now, $session->absoluteExpiresAt),
         );
     }
 
-    /**
-     * @throws JsonException
-     */
+    private function refreshTokenExpiresAt(DateTimeImmutable $now, DateTimeImmutable $absoluteExpiresAt): DateTimeImmutable
+    {
+        return min(self::plusSeconds($now, $this->config->refreshTtlSeconds), $absoluteExpiresAt);
+    }
+
+    /** @throws InvalidArgumentException invalid custom claims, subject or custom claims not encodable as JSON, or access token too long */
     private function createPair(
         RefreshToken       $refreshToken,
         RefreshTokenRecord $record,
@@ -237,7 +272,7 @@ final readonly class TokenService
         $this->assertCustomClaims($customClaims);
 
         $issuedAt = $now->getTimestamp();
-        $expiresAt = $issuedAt + $this->config->accessTtlSeconds;
+        $expiresAt = min($issuedAt + $this->config->accessTtlSeconds, $session->absoluteExpiresAt->getTimestamp());
         $claims = [
             'iss' => $this->config->issuer,
             'aud' => $this->config->audience,
@@ -251,8 +286,18 @@ final readonly class TokenService
             ...$customClaims,
         ];
 
+        try {
+            $accessToken = $this->encoder->encode($claims, $this->keys->signingKey());
+        } catch (JsonException $exception) {
+            throw new InvalidArgumentException('Subject and custom claims must be encodable as JSON: '.$exception->getMessage(), previous: $exception);
+        }
+
+        if (strlen($accessToken) > $this->config->maxTokenLength) {
+            throw new InvalidArgumentException('Access token is longer than maxTokenLength, reduce custom claims.');
+        }
+
         return new TokenPair(
-            accessToken: $this->encoder->encode($claims, $this->keys->signingKey()),
+            accessToken: $accessToken,
             accessTokenExpiresAt: DateTimeImmutable::createFromTimestamp($expiresAt),
             refreshToken: $refreshToken->toString(),
             refreshTokenExpiresAt: $record->expiresAt,
@@ -275,12 +320,22 @@ final readonly class TokenService
 
     private function handleReuse(RefreshTokenRecord $record, DateTimeImmutable $now): TokenException
     {
-        if ($now < $record->rotatedAt->modify(sprintf('+%d seconds', $this->config->reuseGraceSeconds))) {
+        if ($now < self::plusSeconds($record->rotatedAt, $this->config->reuseGraceSeconds)) {
             return new RefreshTokenAlreadyRotatedException;
         }
 
         $this->sessions->revokeSession($record->sessionId, 'reuse_detected', $now);
 
         return new RefreshTokenReusedException;
+    }
+
+    /**
+     * The modifier is always "+N seconds" with an integer N, so modify() cannot throw DateMalformedStringException.
+     *
+     * @noinspection PhpUnhandledExceptionInspection
+     */
+    private static function plusSeconds(DateTimeImmutable $time, int $seconds): DateTimeImmutable
+    {
+        return $time->modify(sprintf('+%d seconds', $seconds));
     }
 }
