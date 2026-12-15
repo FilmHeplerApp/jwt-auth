@@ -1,0 +1,43 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use FilmHelper\JwtAuth\Exception\InvalidKeyException;
+use FilmHelper\JwtAuth\Key\KeyConstraints;
+
+require $_composer_autoload_path ?? __DIR__.'/../vendor/autoload.php';
+
+$type = $argv[1] ?? '';
+$option = $argv[2] ?? '';
+
+if ($argc !== 3 || !in_array($type, ['eddsa', 'hs256'], true) || !str_starts_with($option, '--kid=')) {
+    fwrite(STDERR, "Usage: jwt-keygen eddsa|hs256 --kid=<kid>\n");
+    exit(1);
+}
+
+$kid = substr($option, strlen('--kid='));
+
+try {
+    KeyConstraints::assertKid($kid);
+} catch (InvalidKeyException $exception) {
+    fwrite(STDERR, $exception->getMessage()."\n");
+    exit(1);
+}
+
+try {
+    if ($type === 'hs256') {
+        $output = base64_encode(random_bytes(64))."\n";
+    } else {
+        $pair = sodium_crypto_sign_keypair();
+
+        $output = 'JWT_SIGNING_KEY_ID='.$kid."\n"
+            .'JWT_SIGNING_SECRET_KEY='.base64_encode(sodium_crypto_sign_secretkey($pair))."\n"
+            .'JWT_VERIFICATION_PUBLIC_KEY='.base64_encode(sodium_crypto_sign_publickey($pair))."\n";
+    }
+} catch (Throwable $exception) {
+    fwrite(STDERR, 'Key generation failed: '.$exception->getMessage()."\n");
+    exit(1);
+}
+
+echo $output;
