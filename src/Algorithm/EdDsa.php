@@ -35,7 +35,7 @@ final readonly class EdDsa implements SignatureAlgorithm
     public function verify(
         string          $signingInput,
         string          $signature,
-        VerificationKey $key
+        VerificationKey $key,
     ): bool {
         KeyConstraints::assertAlgorithm($key, self::NAME);
 

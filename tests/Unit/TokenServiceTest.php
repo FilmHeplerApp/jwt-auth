@@ -267,9 +267,41 @@ final class TokenServiceTest extends TestCase
 
         $this->assertFails(InvalidRefreshTokenException::class, $forged, $mustNotRun);
 
+        $rotated = $this->service->refresh($pair->refreshToken);
+
+        $this->assertFails(RefreshTokenAlreadyRotatedException::class, $pair->refreshToken, $mustNotRun);
+
         $this->service->revokeSession($pair->sessionId);
 
-        $this->assertFails(SessionRevokedException::class, $pair->refreshToken, $mustNotRun);
+        $this->assertFails(SessionRevokedException::class, $rotated->refreshToken, $mustNotRun);
+
+        $expired = $this->service->issue('42');
+        $this->clock->advance(2_592_000);
+
+        $this->assertFails(RefreshTokenExpiredException::class, $expired->refreshToken, $mustNotRun);
+    }
+
+    #[Test]
+    public function store_decides_when_refresh_or_logout_lands_during_callback(): void
+    {
+        $pair = $this->service->issue('42');
+        $concurrentRefresh = function () use ($pair): array {
+            $this->service->refresh($pair->refreshToken);
+
+            return [];
+        };
+
+        $this->assertFails(RefreshTokenAlreadyRotatedException::class, $pair->refreshToken, $concurrentRefresh);
+        self::assertNull($this->store->findSession($pair->sessionId)->revokedAt);
+
+        $next = $this->service->issue('42');
+        $concurrentLogout = function () use ($next): array {
+            $this->service->revokeSession($next->sessionId);
+
+            return [];
+        };
+
+        $this->assertFails(SessionRevokedException::class, $next->refreshToken, $concurrentLogout);
     }
 
     #[Test]

@@ -13,7 +13,7 @@ JWT access tokens with rotating opaque refresh tokens. The package does not depe
 }
 ```
 
-PHP 8.4 with `json`, `mbstring`, `openssl` and `sodium` is required.
+PHP 8.4 with `json`, `openssl` and `sodium` is required.
 
 ## Usage
 
@@ -47,11 +47,11 @@ $revoked = $tokens->revokeSessionForSubject($userId, $sessionId);
 
 **Do not call `refresh()` inside an outer database transaction.** When a stolen token is detected, the session is revoked and an exception is thrown. Rolling back the outer transaction would undo the revocation.
 
-Custom claims for the new access token come from a callback. It receives the session and runs only after the token secret is verified and the session is found active, so it is safe to load the user by `$session->subject` there. To refuse a blocked user, revoke the session inside the callback and throw: the refresh token stays unspent and the exception reaches the caller.
+Custom claims for the new access token come from a callback. It receives the session and runs only after the token secret is verified, the session is found neither revoked nor expired and the token is neither rotated nor expired, so it is safe to load the user by `$session->subject` there. To refuse a blocked user, revoke the session inside the callback and throw: the refresh token stays unspent and the exception reaches the caller.
 
 An access token never outlives its session, and an access token longer than `maxTokenLength` is never issued: `issue()` and `refresh()` throw `InvalidArgumentException` before anything is stored.
 
-A repeated refresh within `reuseGraceSeconds` fails with `refresh_token_already_rotated` and keeps the session. The client should use the latest pair it has saved.
+A repeated refresh within `reuseGraceSeconds` fails with `refresh_token_already_rotated` and keeps the session. The client should use the latest pair it has saved. If it has no newer pair because the first response was lost, the user has to sign in again: repeating the same token after the grace period is treated as theft and revokes the session.
 
 ## Keys
 

@@ -115,8 +115,10 @@ final readonly class TokenService
      * and an exception is thrown, so rolling back the transaction would undo the revocation.
      *
      * $customClaims returns the claims for the new access token. It is called only after the token secret
-     * is verified and the session is found active, so it may load the user by $session->subject.
-     * An exception thrown from it leaves the refresh token unspent.
+     * is verified, the session is found neither revoked nor expired and the token is neither rotated nor expired,
+     * so it may load the user by $session->subject. An exception thrown from it leaves the refresh token unspent.
+     * The store still has the final word: a concurrent refresh or logout that lands while the callback runs
+     * is reported by rotate() and no pair is returned.
      *
      * @param  (Closure(Session): array<string, scalar|list<scalar>>)|null  $customClaims
      *
@@ -130,8 +132,8 @@ final readonly class TokenService
      */
     public function refresh(#[SensitiveParameter] string $refreshToken, ?Closure $customClaims = null): TokenPair
     {
-        $presentedToken = $this->resolveRefreshToken($refreshToken);
-        $session = $this->sessions->findSession($presentedToken->sessionId) ?? throw new InvalidRefreshTokenException;
+        $record = $this->resolveRefreshToken($refreshToken);
+        $session = $this->sessions->findSession($record->sessionId) ?? throw new InvalidRefreshTokenException;
         $now = $this->clock->now();
 
         if ($now >= $session->absoluteExpiresAt) {
@@ -142,10 +144,18 @@ final readonly class TokenService
             throw new SessionRevokedException;
         }
 
+        if ($record->rotatedAt !== null) {
+            throw $this->handleReuse($record, $now);
+        }
+
+        if ($record->expiresAt <= $now) {
+            throw new RefreshTokenExpiredException;
+        }
+
         $newToken = RefreshToken::generate($session->id, $this->random);
         $newRecord = $this->createRecord($newToken, $session, $now);
         $pair = $this->createPair($newToken, $newRecord, $session, $customClaims === null ? [] : $customClaims($session), $now);
-        $result = $this->sessions->rotate($presentedToken->hash(), $newRecord, $now);
+        $result = $this->sessions->rotate($record->tokenHash, $newRecord, $now);
 
         return match ($result->status) {
             RotationStatus::Rotated => $pair,
@@ -233,16 +243,21 @@ final readonly class TokenService
     }
 
 
-    private function resolveRefreshToken(#[SensitiveParameter] string $refreshToken): RefreshToken
+    /**
+     * Finds the record of the presented token and makes sure its secret belongs to the session named in the token.
+     *
+     * @throws InvalidRefreshTokenException
+     */
+    private function resolveRefreshToken(#[SensitiveParameter] string $refreshToken): RefreshTokenRecord
     {
         $token = RefreshToken::parse($refreshToken);
         $record = $this->sessions->findRefreshToken($token->hash());
 
-        if ($record?->sessionId !== $token->sessionId) {
+        if ($record === null || $record->sessionId !== $token->sessionId) {
             throw new InvalidRefreshTokenException;
         }
 
-        return $token;
+        return $record;
     }
 
     private function createRecord(RefreshToken $token, Session $session, DateTimeImmutable $now): RefreshTokenRecord
