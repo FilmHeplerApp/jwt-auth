@@ -29,6 +29,7 @@ trait SessionStoreContractTests
         self::assertSame($session->expiresAt->getTimestamp(), $found->expiresAt->getTimestamp());
         self::assertSame($session->absoluteExpiresAt->getTimestamp(), $found->absoluteExpiresAt->getTimestamp());
         self::assertSame($session->id, $token?->sessionId);
+        self::assertSame(hash('sha256', 'A1'), $token->tokenHash);
         self::assertNull($token->rotatedAt);
     }
 

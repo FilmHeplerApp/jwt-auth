@@ -160,7 +160,7 @@ Refresh tokens do not depend on signing keys, so rotation signs no one out.
 
 ### Compromised key
 
-If the private key of the active pair leaks, do not wait. Generate a new pair and deploy it as in step 4: the new pair in the `JWT_SIGNING_*` and `JWT_VERIFICATION_PUBLIC_KEY` variables, with `JWT_PREVIOUS_*` empty. Access tokens signed with the leaked key are rejected at once with `unknown_key`. Refresh tokens keep working, so a client that refreshes after a rejected access token stays signed in.
+If the private key of the active pair leaks, do not wait. Generate a new pair and deploy it as in step 4: the new pair in the `JWT_SIGNING_*` and `JWT_VERIFICATION_PUBLIC_KEY` variables, with `JWT_PREVIOUS_*` empty. Access tokens signed with the leaked key are rejected at once with `unknown_key`. Refresh tokens keep working, so users stay signed in only if the client answers `unknown_key` with a refresh. If the application maps `unknown_key` to an error after which the client signs the user out, every user has to sign in again.
 
 ## Implementing a session store
 
