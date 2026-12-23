@@ -1,0 +1,6 @@
+.DS_Store
+/.idea
+/.phpunit.cache
+/auth.json
+/composer.lock
+/vendor
